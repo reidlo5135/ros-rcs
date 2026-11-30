@@ -2267,10 +2267,15 @@ export function SceneViewport({
         previousMapInputsRef.current.localCostmap;
 
       if (previousGrid !== grid) {
-        if (grid && texRef.current
+        if (grid && texRef.current && previousGrid
           && texRef.current.image.width === grid.info.width
-          && texRef.current.image.height === grid.info.height) {
-          // Same dimensions → refresh pixels in-place, no GPU object re-allocation
+          && texRef.current.image.height === grid.info.height
+          && previousGrid.info.resolution === grid.info.resolution
+          && previousGrid.info.origin.position.x === grid.info.origin.position.x
+          && previousGrid.info.origin.position.y === grid.info.origin.position.y) {
+          // Same dimensions AND same placement → refresh pixels in-place, no GPU object re-allocation.
+          // A rolling window (the local costmap) keeps its size while its origin follows the robot:
+          // refreshing only the pixels left them drawn where the window first was.
           refreshOccupancyTexture(texRef.current, grid, palette);
         } else {
           // Dimensions changed or first load → rebuild mesh + texture
