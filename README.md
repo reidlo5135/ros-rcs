@@ -1,5 +1,9 @@
 # RCS
 
+![RCS web app, Manual tab, connected over MQTT to a robot driving a Gazebo office world](docs/rcs_drive.webp)
+
+*RCS Web App Manual 탭 (배속): Gazebo 사무실 월드에서 ros-amr-navigation 으로 주행하는 로봇에 MQTT 로 붙어 지도 · 경로 · 상태를 실시간으로 보여준다.*
+
 ![alt text](docs/screenshot.png)
 ![alt text](docs/screenshot2.png)
 Robot Control System for AMR operations, visualization, and simulation.
