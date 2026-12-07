@@ -943,7 +943,8 @@ function fillOccupancyPixels(
 
       if (palette === "map") {
         if (value < 0) {
-          red = 201; green = 201; blue = 201; alpha = 255;
+          // RViz's "map" scheme: unknown is grey-green, so it never reads as the white of free space.
+          red = 112; green = 137; blue = 134; alpha = 255;
         } else if (value >= 50) {
           red = 36; green = 22; blue = 48; alpha = 255;
         } else {
