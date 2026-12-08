@@ -1328,6 +1328,11 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
             scheduleBridgePatch({ global_path: undefined, local_path: undefined });
             setActiveGoalIndex(res.completed_goals ?? Number.MAX_SAFE_INTEGER);
           }
+          // The robot does not always follow a finished route with a terminal navigation/status,
+          // so the result's own status code closes the goal too.
+          if (res.completed && typeof res.status_code === "number") {
+            applyGoalStatusCode(res.status_code);
+          }
           if (res.accepted === false && typeof res.message === "string") {
             pushEvent(`Navigation rejected: ${res.message}`);
             routeActiveRef.current = false;
