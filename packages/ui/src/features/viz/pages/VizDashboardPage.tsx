@@ -632,6 +632,35 @@ function parseRobotDescription(payload: unknown): RobotDescriptionMessage | null
   };
 }
 
+/** Motion label from the controller's flags (amr_msgs/MotionStatus sends flags, not a label). */
+function motionLabelFromFlags(record: Record<string, unknown>): string {
+  if (record.safety_gate_blocked === true || record.costmap_blocked === true || record.blocked === true) {
+    return "Blocked";
+  }
+  if (record.stalled === true) {
+    return "Stalled";
+  }
+  return record.active === true ? "Moving" : "Idle";
+}
+
+/** Blocked-source label from the controller's flags, in the footprint colours' terms. */
+function blockedSourceFromFlags(record: Record<string, unknown>): string {
+  if (record.safety_gate_blocked === true) {
+    return "Safety Gate";
+  }
+  if (record.costmap_blocked === true) {
+    return "Costmap";
+  }
+  if (record.blocked === true || record.obstacle_detected === true) {
+    return "Obstacle";
+  }
+  return "Clear";
+}
+
+/**
+ * Parses a motion-status payload. `goal_state` stays undefined when the payload has none: the goal's
+ * state comes from navigation/status, and a motion update (several a second) must not reset it.
+ */
 function parseMotionStatus(payload: unknown) {
   const record = extractRecord(payload);
   if (!record) {
@@ -645,7 +674,7 @@ function parseMotionStatus(payload: unknown) {
       ? record.motion
       : typeof record.state === "string"
         ? record.state
-        : INITIAL_MOTION_STATUS.motion,
+        : motionLabelFromFlags(record),
     state: typeof record.state === "string" ? record.state : undefined,
     active: typeof record.active === "boolean" ? record.active : undefined,
     goal_reached: typeof record.goal_reached === "boolean" ? record.goal_reached : undefined,
@@ -655,12 +684,12 @@ function parseMotionStatus(payload: unknown) {
       ? record.goal
       : typeof record.goal_state === "string"
         ? record.goal_state
-        : INITIAL_MOTION_STATUS.goal_state,
+        : undefined,
     blocked_source: typeof record.blocked_source === "string"
       ? record.blocked_source
       : typeof record.blocked_by === "string"
         ? record.blocked_by
-        : INITIAL_MOTION_STATUS.blocked_source,
+        : blockedSourceFromFlags(record),
     blocked_by: typeof record.blocked_by === "string" ? record.blocked_by : undefined,
     blocked_pose: blockedPose ?? undefined,
     has_blocked_pose: typeof record.has_blocked_pose === "boolean"
@@ -920,6 +949,11 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
     }
     return 1;
   })();
+
+  // The goal's state as navigation/status last reported it. Kept apart from the bridge state: that
+  // state commits in a deferred transition, so a motion update (several a second) built from it can
+  // carry an older goal state back over a newer one.
+  const goalStateRef = useRef<string>(INITIAL_MOTION_STATUS.goal_state ?? "Idle");
 
   const scheduleBridgePatch = (patch: Partial<BridgeState>) => {
     pendingBridgePatchRef.current = {
@@ -1227,12 +1261,13 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
           const latest = rec.status_list[rec.status_list.length - 1] as { status?: number };
           const code = typeof latest.status === "number" ? latest.status : -1;
           const GOAL_STATUS_LABEL: Record<number, string> = {
-            1: "Idle", 2: "Executing", 3: "Canceling", 4: "Succeeded", 5: "Canceled", 6: "Aborted",
+            1: "Accepted", 2: "Executing", 3: "Canceling", 4: "Succeeded", 5: "Canceled", 6: "Aborted",
           };
           const label = GOAL_STATUS_LABEL[code] ?? "Idle";
+          goalStateRef.current = label;
           scheduleBridgePatch({
             motion_status: {
-              ...(bridgeStateRef.current.motion_status ?? INITIAL_MOTION_STATUS),
+              ...(pendingBridgePatchRef.current.motion_status ?? bridgeStateRef.current.motion_status ?? INITIAL_MOTION_STATUS),
               goal_state: label,
             },
           });
@@ -1385,7 +1420,12 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
         case "motionStatus": {
           const nextStatus = parseMotionStatus(effectivePayload);
           if (nextStatus) {
-            scheduleBridgePatch({ motion_status: nextStatus });
+            scheduleBridgePatch({
+              motion_status: {
+                ...nextStatus,
+                goal_state: nextStatus.goal_state ?? goalStateRef.current,
+              },
+            });
           }
           break;
         }
