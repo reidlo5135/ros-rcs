@@ -965,9 +965,9 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
   // carry older values back over newer ones. Both reset when the session or the robot changes.
   const goalStateRef = useRef<string>("Idle");
   const lastMotionStatusRef = useRef<MotionStatusMessage | null>(null);
-  // True while the joystick is off centre (velocity commands are streaming).
+  // True while the joystick is off centre; teleopStopRef sends the stop to where that stream goes.
   const teleopDrivingRef = useRef<boolean>(false);
-  const stopTeleopRef = useRef<() => void>(() => {});
+  const teleopStopRef = useRef<{ topic: string; send: () => void } | null>(null);
 
   const scheduleBridgePatch = (patch: Partial<BridgeState>) => {
     pendingBridgePatchRef.current = {
@@ -1002,6 +1002,15 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
     lastMotionStatusRef.current = null;
     scheduleBridgePatch({ motion_status: undefined });
   };
+
+  // Leaving the page while the stick is held stops the robot. Declared before the effect that ends
+  // the MQTT client on unmount: cleanups run in declaration order, and the stop needs the client.
+  useEffect(() => () => {
+    if (teleopDrivingRef.current) {
+      teleopDrivingRef.current = false;
+      teleopStopRef.current?.send();
+    }
+  }, []);
 
   useEffect(() => {
     bridgeStateRef.current = bridgeState;
@@ -1550,11 +1559,21 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
     if (Math.abs(teleopLinearX) < 0.0001 && Math.abs(teleopAngularZ) < 0.0001) {
       if (teleopDrivingRef.current) {
         teleopDrivingRef.current = false;
-        publishCommand(commandTopics.motionCommand, { linear_x: 0, angular_z: 0 }, "Motion Stop");
+        teleopStopRef.current?.send();
       }
       return;
     }
+    // The stop goes where this stream goes (tick below keeps this render's robot and topic). If the
+    // robot or the topic changed while the stick was held, stop the old one before streaming anew.
+    const streamTopic = resolveConfiguredTopic(commandTopics.motionCommand, robotId);
+    if (teleopDrivingRef.current && teleopStopRef.current && teleopStopRef.current.topic !== streamTopic) {
+      teleopStopRef.current.send();
+    }
     teleopDrivingRef.current = true;
+    teleopStopRef.current = {
+      topic: streamTopic,
+      send: () => publishCommand(commandTopics.motionCommand, { linear_x: 0, angular_z: 0 }, "Motion Stop"),
+    };
 
     let previousTime = performance.now();
     let animationFrame = 0;
@@ -1599,16 +1618,6 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
       window.cancelAnimationFrame(animationFrame);
     };
   }, [teleopAngularZ, teleopLinearX]);
-
-  // Leaving the page while the stick is held still stops the robot.
-  stopTeleopRef.current = () =>
-    publishCommand(commandTopics.motionCommand, { linear_x: 0, angular_z: 0 }, "Motion Stop");
-  useEffect(() => () => {
-    if (teleopDrivingRef.current) {
-      teleopDrivingRef.current = false;
-      stopTeleopRef.current();
-    }
-  }, []);
 
   return (
     <main className="rcs-shell">
