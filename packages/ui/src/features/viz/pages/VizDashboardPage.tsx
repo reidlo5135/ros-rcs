@@ -959,6 +959,9 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
   // state commits in a deferred transition, so a motion update (several a second) built from it can
   // carry an older goal state back over a newer one.
   const goalStateRef = useRef<string>(INITIAL_MOTION_STATUS.goal_state ?? "Idle");
+  // True while the joystick is off centre (velocity commands are streaming).
+  const teleopDrivingRef = useRef<boolean>(false);
+  const stopTeleopRef = useRef<() => void>(() => {});
 
   const scheduleBridgePatch = (patch: Partial<BridgeState>) => {
     pendingBridgePatchRef.current = {
@@ -1511,10 +1514,17 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
   }, [connectionLabel, robotId]);
 
   useEffect(() => {
-    // When both axes are zero there is nothing to integrate – skip the loop entirely.
+    // When both axes are zero there is nothing to integrate – skip the loop entirely. Coming back to
+    // zero is the release: send one stop then. (A stop in the cleanup below went out on every stick
+    // move too, between the velocity commands.)
     if (Math.abs(teleopLinearX) < 0.0001 && Math.abs(teleopAngularZ) < 0.0001) {
+      if (teleopDrivingRef.current) {
+        teleopDrivingRef.current = false;
+        publishCommand(commandTopics.motionCommand, { linear_x: 0, angular_z: 0 }, "Motion Stop");
+      }
       return;
     }
+    teleopDrivingRef.current = true;
 
     let previousTime = performance.now();
     let animationFrame = 0;
@@ -1557,10 +1567,18 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
     animationFrame = window.requestAnimationFrame(tick);
     return () => {
       window.cancelAnimationFrame(animationFrame);
-      // Publish zero-velocity stop when joystick is released
-      publishCommand(commandTopics.motionCommand, { linear_x: 0, angular_z: 0 }, "Motion Stop");
     };
   }, [teleopAngularZ, teleopLinearX]);
+
+  // Leaving the page while the stick is held still stops the robot.
+  stopTeleopRef.current = () =>
+    publishCommand(commandTopics.motionCommand, { linear_x: 0, angular_z: 0 }, "Motion Stop");
+  useEffect(() => () => {
+    if (teleopDrivingRef.current) {
+      teleopDrivingRef.current = false;
+      stopTeleopRef.current();
+    }
+  }, []);
 
   return (
     <main className="rcs-shell">
