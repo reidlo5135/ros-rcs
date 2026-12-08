@@ -1073,11 +1073,16 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
     }
   };
 
-  /** `logSuccess: false` for periodic traffic (the ping): failures still go to the event list. */
-  const publishCommand = (topic: string, payload: unknown, label: string, logSuccess = true) => {
+  /**
+   * `logEachCall: false` for periodic or per-frame traffic (the ping, the joystick stream): no row per
+   * call, sent or blocked; a publish error is still logged.
+   */
+  const publishCommand = (topic: string, payload: unknown, label: string, logEachCall = true) => {
     const client = clientRef.current;
     if (!client || !client.connected) {
-      pushEvent(`${label} blocked: MQTT is not connected`);
+      if (logEachCall) {
+        pushEvent(`${label} blocked: MQTT is not connected`);
+      }
       return;
     }
 
@@ -1088,7 +1093,7 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
         return;
       }
 
-      if (logSuccess) {
+      if (logEachCall) {
         pushEvent(`${label} published: ${resolvedTopic}`);
       }
     });
