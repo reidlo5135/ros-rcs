@@ -5,6 +5,8 @@ export type DashboardShellProps = {
 export type EventEntry = {
   time: string;
   text: string;
+  /** Unique per event: two identical texts in the same second are still two rows. */
+  id?: number;
 };
 
 export type LayerIconKind =

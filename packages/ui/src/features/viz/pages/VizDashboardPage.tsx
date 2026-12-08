@@ -58,6 +58,8 @@ type JoystickPadProps = {
 type EventEntry = {
   time: string;
   text: string;
+  /** Unique per event: two identical texts in the same second are still two rows. */
+  id?: number;
 };
 
 type LayerIconKind =
@@ -151,11 +153,14 @@ function shapeNormalized(value: number) {
   return Math.sign(value) * (magnitude ** RESPONSE_EXPONENT);
 }
 
+let nextEventId = 1;
+
 function createEvent(text: string): EventEntry {
   const now = new Date();
   return {
     time: now.toLocaleTimeString("en-GB", { hour12: false }),
     text,
+    id: nextEventId++,
   };
 }
 
@@ -1024,7 +1029,8 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
     setEvents((current) => [createEvent(text), ...current].slice(0, 24));
   };
 
-  const publishCommand = (topic: string, payload: unknown, label: string) => {
+  /** `logSuccess: false` for periodic traffic (the ping): failures still go to the event list. */
+  const publishCommand = (topic: string, payload: unknown, label: string, logSuccess = true) => {
     const client = clientRef.current;
     if (!client || !client.connected) {
       pushEvent(`${label} blocked: MQTT is not connected`);
@@ -1038,7 +1044,9 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
         return;
       }
 
-      pushEvent(`${label} published: ${resolvedTopic}`);
+      if (logSuccess) {
+        pushEvent(`${label} published: ${resolvedTopic}`);
+      }
     });
   };
 
@@ -1494,7 +1502,7 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
       publishCommand(commandTopics.systemPing, {
         request_id: requestId,
         sent_at_ms: sentAtMs,
-      }, "System Ping");
+      }, "System Ping", false);
     };
 
     publishPing();
@@ -1515,11 +1523,11 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
       const deltaSeconds = Math.min((now - previousTime) / 1000, 0.05);
       previousTime = now;
 
-      // Publish velocity to robot at rAF rate
+      // Publish velocity to robot at rAF rate (a stream, so not an event each frame)
       publishCommand(commandTopics.motionCommand, {
         linear_x: teleopLinearX,
         angular_z: teleopAngularZ,
-      }, "Motion Command");
+      }, "Motion Command", false);
 
       if (!livePoseActiveRef.current) {
         setBridgeState((current: BridgeState) => {

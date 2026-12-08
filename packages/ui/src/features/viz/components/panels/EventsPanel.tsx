@@ -13,7 +13,7 @@ export function EventsPanel({ events }: EventsPanelProps) {
 
       <div className="rcs-event-list">
         {events.map((event) => (
-          <article className="rcs-event" key={`${event.time}-${event.text}`}>
+          <article className="rcs-event" key={event.id ?? `${event.time}-${event.text}`}>
             <time>{event.time}</time>
             <strong>{event.text}</strong>
           </article>
