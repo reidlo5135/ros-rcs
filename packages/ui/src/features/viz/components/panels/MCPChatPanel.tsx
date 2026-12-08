@@ -254,7 +254,16 @@ export function MCPChatPanel({
     content: string,
     category?: string,
   ) => {
-    setMessages((prev) => [...prev, createMessage(role, content, category)]);
+    setMessages((prev) => {
+      const next = createMessage(role, content, category);
+      // Drive progress arrives several times a second: keep one live line for it instead of a new
+      // bubble each time, so the order and the replies stay on screen.
+      const last = prev[prev.length - 1];
+      if (category === "navigation.feedback" && last?.category === "navigation.feedback") {
+        return [...prev.slice(0, -1), { ...next, id: last.id }];
+      }
+      return [...prev, next];
+    });
   };
 
   const handleIncomingPayload = (raw: string) => {
