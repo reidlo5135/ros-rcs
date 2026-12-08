@@ -111,6 +111,11 @@ function createScenePose(x: number, y: number, yaw: number): Pose {
 }
 
 const DEFAULT_ROBOT_POSE = createScenePose(-0.4, -0.1, 0);
+/** action_msgs/GoalStatus codes as the Navigation Status panel's Goal row reads them. */
+const GOAL_STATUS_LABEL: Record<number, string> = {
+  1: "Accepted", 2: "Executing", 3: "Canceling", 4: "Succeeded", 5: "Canceled", 6: "Aborted",
+};
+
 const INITIAL_MOTION_STATUS: MotionStatusMessage = {
   motion: "Idle",
   remaining_distance: undefined,
@@ -684,7 +689,7 @@ function parseMotionStatus(payload: unknown) {
     active: typeof record.active === "boolean" ? record.active : undefined,
     goal_reached: typeof record.goal_reached === "boolean" ? record.goal_reached : undefined,
     remaining_distance: coerceNumber(record.remaining_distance) ?? coerceNumber(record.remaining) ?? undefined,
-    heading: coerceNumber(record.heading) ?? coerceNumber(record.heading_error),
+    heading: coerceNumber(record.heading) ?? coerceNumber(record.heading_error) ?? undefined,
     goal_state: typeof record.goal === "string"
       ? record.goal
       : typeof record.goal_state === "string"
@@ -955,10 +960,11 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
     return 1;
   })();
 
-  // The goal's state as navigation/status last reported it. Kept apart from the bridge state: that
-  // state commits in a deferred transition, so a motion update (several a second) built from it can
-  // carry an older goal state back over a newer one.
-  const goalStateRef = useRef<string>(INITIAL_MOTION_STATUS.goal_state ?? "Idle");
+  // The goal state navigation/status last reported, and the last motion status as parsed. Kept apart
+  // from the bridge state: that state commits in a deferred transition, so a patch built from it can
+  // carry older values back over newer ones. Both reset when the session or the robot changes.
+  const goalStateRef = useRef<string>("Idle");
+  const lastMotionStatusRef = useRef<MotionStatusMessage | null>(null);
   // True while the joystick is off centre (velocity commands are streaming).
   const teleopDrivingRef = useRef<boolean>(false);
   const stopTeleopRef = useRef<() => void>(() => {});
@@ -990,6 +996,13 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
     });
   };
 
+  /** Forgets the goal and motion state of the previous session or robot. */
+  const resetNavigationStatus = () => {
+    goalStateRef.current = "Idle";
+    lastMotionStatusRef.current = null;
+    scheduleBridgePatch({ motion_status: undefined });
+  };
+
   useEffect(() => {
     bridgeStateRef.current = bridgeState;
   }, [bridgeState]);
@@ -1001,6 +1014,9 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
   useEffect(() => {
     const previousRobotId = robotIdRef.current;
     robotIdRef.current = robotId;
+    if (previousRobotId !== robotId) {
+      resetNavigationStatus();
+    }
 
     const client = clientRef.current;
     if (!client || !client.connected || previousRobotId === robotId) {
@@ -1030,6 +1046,31 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
 
   const pushEvent = (text: string) => {
     setEvents((current) => [createEvent(text), ...current].slice(0, 24));
+  };
+
+  /** A goal status code (action_msgs GoalStatus) from navigation/status or a finished navigation/result. */
+  const applyGoalStatusCode = (code: number) => {
+    const label = GOAL_STATUS_LABEL[code] ?? "Idle";
+    goalStateRef.current = label;
+    scheduleBridgePatch({
+      motion_status: {
+        ...(lastMotionStatusRef.current ?? INITIAL_MOTION_STATUS),
+        goal_state: label,
+      },
+    });
+    // Auto-clear paths and waypoints on any terminal state
+    if ((code === 4 || code === 5 || code === 6) && routeActiveRef.current) {
+      routeActiveRef.current = false;
+      // Clear global/local plan from scene immediately
+      scheduleBridgePatch({ global_path: undefined, local_path: undefined });
+      if (autoClearTimerRef.current != null) clearTimeout(autoClearTimerRef.current);
+      autoClearTimerRef.current = setTimeout(() => {
+        autoClearTimerRef.current = null;
+        setRouteWaypoints([]);
+        setActiveGoalIndex(-1);
+        pushEvent(`Route ${label.toLowerCase()} – waypoints cleared automatically`);
+      }, 1500);
+    }
   };
 
   /** `logSuccess: false` for periodic traffic (the ping): failures still go to the event list. */
@@ -1185,6 +1226,7 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
     if (clientRef.current) {
       disconnectMqtt("MQTT session reset");
     }
+    resetNavigationStatus();
 
     setConnectionLabel(`Connecting: ${mqttUrl}`);
     pushEvent(`Connecting: ${mqttUrl}`);
@@ -1271,30 +1313,7 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
         if (rec && Array.isArray(rec.status_list) && rec.status_list.length > 0) {
           const latest = rec.status_list[rec.status_list.length - 1] as { status?: number };
           const code = typeof latest.status === "number" ? latest.status : -1;
-          const GOAL_STATUS_LABEL: Record<number, string> = {
-            1: "Accepted", 2: "Executing", 3: "Canceling", 4: "Succeeded", 5: "Canceled", 6: "Aborted",
-          };
-          const label = GOAL_STATUS_LABEL[code] ?? "Idle";
-          goalStateRef.current = label;
-          scheduleBridgePatch({
-            motion_status: {
-              ...(pendingBridgePatchRef.current.motion_status ?? bridgeStateRef.current.motion_status ?? INITIAL_MOTION_STATUS),
-              goal_state: label,
-            },
-          });
-          // Auto-clear paths and waypoints on any terminal state
-          if ((code === 4 || code === 5 || code === 6) && routeActiveRef.current) {
-            routeActiveRef.current = false;
-            // Clear global/local plan from scene immediately
-            scheduleBridgePatch({ global_path: undefined, local_path: undefined });
-            if (autoClearTimerRef.current != null) clearTimeout(autoClearTimerRef.current);
-            autoClearTimerRef.current = setTimeout(() => {
-              autoClearTimerRef.current = null;
-              setRouteWaypoints([]);
-              setActiveGoalIndex(-1);
-              pushEvent(`Route ${label.toLowerCase()} – waypoints cleared automatically`);
-            }, 1500);
-          }
+          applyGoalStatusCode(code);
         }
         return;
       }
@@ -1431,6 +1450,7 @@ export function VizDashboardPage({ productName }: DashboardShellProps) {
         case "motionStatus": {
           const nextStatus = parseMotionStatus(effectivePayload);
           if (nextStatus) {
+            lastMotionStatusRef.current = nextStatus;
             scheduleBridgePatch({
               motion_status: {
                 ...nextStatus,
