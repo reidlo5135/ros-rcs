@@ -151,6 +151,110 @@ function boundsFromGrid(grid: OccupancyGridMessage) {
   return bounds;
 }
 
+// Share of known cells allowed outside the bounds on each side, so a few stray max-range rays
+// do not stretch the area the view keeps on screen.
+const KNOWN_BOUNDS_TRIM = 0.01;
+const knownBoundsCache = new WeakMap<OccupancyGridMessage, Bounds2D | null>();
+
+// Bounds of the cells the robot has actually seen (free or occupied), in the map frame — not the
+// whole grid: slam_toolbox's grid is mostly unknown margin around what it has drawn.
+// Null while nothing is known yet.
+function knownBoundsFromGrid(grid: OccupancyGridMessage): Bounds2D | null {
+  const cached = knownBoundsCache.get(grid);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const { width, height, resolution } = grid.info;
+  const perCol = new Uint32Array(width);
+  const perRow = new Uint32Array(height);
+  let total = 0;
+  for (let row = 0; row < height; row += 1) {
+    for (let col = 0; col < width; col += 1) {
+      if ((grid.data[(row * width) + col] ?? -1) >= 0) {
+        perCol[col] += 1;
+        perRow[row] += 1;
+        total += 1;
+      }
+    }
+  }
+  let result: Bounds2D | null = null;
+  if (total > 0) {
+    const cut = Math.floor(total * KNOWN_BOUNDS_TRIM);
+    const span = (counts: Uint32Array) => {
+      let low = 0;
+      for (let seen = counts[0]; seen <= cut && low < counts.length - 1; seen += counts[low]) {
+        low += 1;
+      }
+      let high = counts.length - 1;
+      for (let seen = counts[high]; seen <= cut && high > low; seen += counts[high]) {
+        high -= 1;
+      }
+      return [low, high + 1];
+    };
+    const [colLow, colHigh] = span(perCol);
+    const [rowLow, rowHigh] = span(perRow);
+    const origin = grid.info.origin.position;
+    const yaw = grid.info.origin.orientation.yaw;
+    result = createEmptyBounds();
+    for (const corner of [
+      rotate2d(colLow * resolution, rowLow * resolution, yaw),
+      rotate2d(colHigh * resolution, rowLow * resolution, yaw),
+      rotate2d(colHigh * resolution, rowHigh * resolution, yaw),
+      rotate2d(colLow * resolution, rowHigh * resolution, yaw),
+    ]) {
+      expandBounds(result, origin.x + corner.x, origin.y + corner.y);
+    }
+  }
+  knownBoundsCache.set(grid, result);
+  return result;
+}
+
+// Top-down view: the point the camera looks at (map frame) and the camera's height above it.
+type TopDownView = { x: number; y: number; height: number };
+
+const VIEW_FIT_MARGIN = 1.08;
+const VIEW_FIT_DURATION_MS = 600;
+
+// The view that keeps `bounds` on screen. "center" puts the bounds in the middle; "least" pans
+// only as far as needed to bring them back inside. Either way the camera only ever rises —
+// a map that has grown past the screen zooms the view out, a small map never zooms it in.
+// Returns null when the bounds are already on screen and nothing has to move.
+function fitTopDownView(
+  bounds: Bounds2D,
+  view: TopDownView,
+  tanHalfFov: number,
+  aspect: number,
+  maxHeight: number,
+  mode: "center" | "least",
+): TopDownView | null {
+  const spanX = bounds.maxX - bounds.minX;
+  const spanY = bounds.maxY - bounds.minY;
+  const needed = Math.max(
+    (spanY * VIEW_FIT_MARGIN) / (2 * tanHalfFov),
+    (spanX * VIEW_FIT_MARGIN) / (2 * tanHalfFov * aspect),
+  );
+  const height = Math.min(Math.max(view.height, needed), maxHeight);
+  const halfY = (height * tanHalfFov) / VIEW_FIT_MARGIN;
+  const halfX = halfY * aspect;
+  const centerX = (bounds.minX + bounds.maxX) / 2;
+  const centerY = (bounds.minY + bounds.maxY) / 2;
+  const axis = (at: number, min: number, max: number, half: number, center: number) => {
+    if (mode === "center" || max - min > 2 * half) {
+      return center;
+    }
+    return Math.min(Math.max(at, max - half), min + half);
+  };
+  const next = {
+    x: axis(view.x, bounds.minX, bounds.maxX, halfX, centerX),
+    y: axis(view.y, bounds.minY, bounds.maxY, halfY, centerY),
+    height,
+  };
+  const moved = Math.abs(next.x - view.x) > 1e-3
+    || Math.abs(next.y - view.y) > 1e-3
+    || Math.abs(next.height - view.height) > 1e-3;
+  return moved ? next : null;
+}
+
 function parseTriplet(value: string | null | undefined, fallback = 0) {
   const tokens = (value ?? "").trim().split(/\s+/).map((token) => Number(token));
   return new THREE.Vector3(
@@ -1649,7 +1753,13 @@ export function SceneViewport({
   } | null>(null);
   const routeMarkersGroupRef = useRef<THREE.Group | null>(null);
   const previewMarkerRef = useRef<THREE.Group | null>(null);
-  const lastCenteredMapSignatureRef = useRef("");
+  // What the free view was last centred on: nothing yet, a costmap (no SLAM map), or the map.
+  // The view centres once per picture and afterwards only moves to keep a growing map on screen.
+  const viewCenteredOnRef = useRef<"none" | "costmap" | "map">("none");
+  // The user has panned, zoomed, tilted or left the free view — auto-fit leaves the camera alone
+  // until the view is reset.
+  const userMovedViewRef = useRef(false);
+  const viewMoveFrameRef = useRef<number | null>(null);
   const previousRobotInputsRef = useRef<{
     robotDescription?: BridgeState["robot_description"];
     tfStatic?: BridgeState["tf_static"];
@@ -1700,6 +1810,46 @@ export function SceneViewport({
   const fpvPitchOffsetRef = useRef(0);
   const fpvDragRef = useRef<{ x: number; y: number } | null>(null);
 
+  const stopViewMove = () => {
+    if (viewMoveFrameRef.current !== null) {
+      cancelAnimationFrame(viewMoveFrameRef.current);
+      viewMoveFrameRef.current = null;
+    }
+  };
+
+  // Moves the top-down camera to `to`, at once (durationMs 0) or eased over durationMs.
+  const moveTopDownView = (to: TopDownView, durationMs: number) => {
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!camera || !controls) {
+      return;
+    }
+    stopViewMove();
+    const place = (view: TopDownView) => {
+      controls.target.set(view.x, 0, -view.y);
+      camera.position.set(view.x, view.height, -(view.y + 0.001));
+      controls.update();
+      renderRef.current?.();
+    };
+    if (durationMs <= 0) {
+      place(to);
+      return;
+    }
+    const from: TopDownView = { x: controls.target.x, y: -controls.target.z, height: camera.position.y };
+    const start = performance.now();
+    const step = (now: number) => {
+      const k = Math.min((now - start) / durationMs, 1);
+      const eased = k < 0.5 ? 2 * k * k : 1 - ((-2 * k + 2) ** 2) / 2;
+      place({
+        x: from.x + ((to.x - from.x) * eased),
+        y: from.y + ((to.y - from.y) * eased),
+        height: from.height + ((to.height - from.height) * eased),
+      });
+      viewMoveFrameRef.current = k < 1 ? requestAnimationFrame(step) : null;
+    };
+    viewMoveFrameRef.current = requestAnimationFrame(step);
+  };
+
   useEffect(() => {
     interactionModeRef.current = interactionMode;
   }, [interactionMode]);
@@ -1721,6 +1871,10 @@ export function SceneViewport({
     const controls = controlsRef.current;
     if (!camera || !controls) {
       return;
+    }
+    if (cameraMode !== "free") {
+      stopViewMove();
+      userMovedViewRef.current = true;
     }
 
     if (cameraMode === "fpv") {
@@ -1826,6 +1980,11 @@ export function SceneViewport({
     controls.target.set(0, 0, 0);
     controls.addEventListener("change", () => {
       renderer.render(scene, camera);
+    });
+    // A pan, zoom or tilt by the user: the view is theirs now — stop any auto-fit move.
+    controls.addEventListener("start", () => {
+      userMovedViewRef.current = true;
+      stopViewMove();
     });
     controls.update();
 
@@ -2066,6 +2225,7 @@ export function SceneViewport({
     gridRef.current = grid;
 
     return () => {
+      stopViewMove();
       clearPreview();
       controls.enabled = true; // always restore on unmount
       observer.disconnect();
@@ -2454,37 +2614,44 @@ export function SceneViewport({
       tfGroupRef.current.visible = layerVisibility.tf;
     }
 
-    const activeMap = state.map ?? state.local_costmap ?? state.global_costmap;
-    if (activeMap) {
-      const mapSignature = [
-        activeMap.info.width,
-        activeMap.info.height,
-        activeMap.info.resolution,
-        activeMap.info.origin.position.x,
-        activeMap.info.origin.position.y,
-        activeMap.info.origin.orientation.yaw,
-      ].join(":");
-
-      if (lastCenteredMapSignatureRef.current !== mapSignature) {
-        const widthMeters = activeMap.info.width * activeMap.info.resolution;
-        const heightMeters = activeMap.info.height * activeMap.info.resolution;
-        const center = rotate2d(
-          widthMeters / 2,
-          heightMeters / 2,
-          activeMap.info.origin.orientation.yaw,
-        );
-        const centerX = activeMap.info.origin.position.x + center.x;
-        const centerY = activeMap.info.origin.position.y + center.y;
-
-        camera.position.x = centerX;
-        camera.position.z = -(centerY + 0.001);
-        if (controls) {
-          controls.target.set(centerX, 0, -centerY);
-          controls.update();
-        } else {
-          camera.lookAt(centerX, 0, -centerY);
+    // Free view: centre once on the first picture, then — like RViz — leave the camera where it
+    // is while slam_toolbox grows the map, moving (eased) only when the map would leave the screen.
+    // A costmap centres the view only while there is no SLAM map; it never moves it afterwards.
+    if (!state.map && viewCenteredOnRef.current === "map") {
+      viewCenteredOnRef.current = "none";
+    }
+    const viewGrid = state.map ?? state.global_costmap ?? state.local_costmap;
+    // The map is fitted by what has been seen in it; a costmap (no map yet) by its extent.
+    const viewBounds = state.map ? knownBoundsFromGrid(state.map) : viewGrid && boundsFromGrid(viewGrid);
+    if (viewBounds && controls && cameraModeRef.current === "free" && !userMovedViewRef.current) {
+      const viewKind = state.map ? "map" : "costmap";
+      const current: TopDownView = { x: controls.target.x, y: -controls.target.z, height: camera.position.y };
+      const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(camera.getEffectiveFOV()) / 2);
+      const fit = (mode: "center" | "least") => fitTopDownView(
+        viewBounds,
+        current,
+        tanHalfFov,
+        camera.aspect,
+        controls.maxDistance,
+        mode,
+      );
+      if (viewCenteredOnRef.current === "none") {
+        const first = fit("center");
+        if (first) {
+          moveTopDownView(first, 0);
         }
-        lastCenteredMapSignatureRef.current = mapSignature;
+        viewCenteredOnRef.current = viewKind;
+      } else if (viewKind === "map" && viewCenteredOnRef.current === "costmap") {
+        const first = fit("center");
+        if (first) {
+          moveTopDownView(first, VIEW_FIT_DURATION_MS);
+        }
+        viewCenteredOnRef.current = "map";
+      } else if (viewKind === "map" && viewMoveFrameRef.current === null) {
+        const keep = fit("least");
+        if (keep) {
+          moveTopDownView(keep, VIEW_FIT_DURATION_MS);
+        }
       }
     }
 
@@ -2522,20 +2689,19 @@ export function SceneViewport({
   useEffect(() => {
     const camera = cameraRef.current;
     const controls = controlsRef.current;
-    const activeMap = state.map ?? state.local_costmap ?? state.global_costmap;
+    // Reset hands the view back to auto-fit.
+    stopViewMove();
+    userMovedViewRef.current = false;
+    viewCenteredOnRef.current = "none";
+    const activeMap = state.map ?? state.global_costmap ?? state.local_costmap;
     if (!camera || !activeMap) {
       return;
     }
 
-    const widthMeters = activeMap.info.width * activeMap.info.resolution;
-    const heightMeters = activeMap.info.height * activeMap.info.resolution;
-    const center = rotate2d(
-      widthMeters / 2,
-      heightMeters / 2,
-      activeMap.info.origin.orientation.yaw,
-    );
-    const centerX = activeMap.info.origin.position.x + center.x;
-    const centerY = activeMap.info.origin.position.y + center.y;
+    // Centre on what the robot has seen; the grid's own middle is mostly unknown margin.
+    const bounds = (state.map && knownBoundsFromGrid(state.map)) ?? boundsFromGrid(activeMap);
+    const centerX = (bounds.minX + bounds.maxX) / 2;
+    const centerY = (bounds.minY + bounds.maxY) / 2;
 
     camera.position.x = centerX;
     camera.position.y = 28;
@@ -2551,14 +2717,7 @@ export function SceneViewport({
     } else {
       camera.lookAt(centerX, 0, -centerY);
     }
-    lastCenteredMapSignatureRef.current = [
-      activeMap.info.width,
-      activeMap.info.height,
-      activeMap.info.resolution,
-      activeMap.info.origin.position.x,
-      activeMap.info.origin.position.y,
-      activeMap.info.origin.orientation.yaw,
-    ].join(":");
+    viewCenteredOnRef.current = state.map ? "map" : "costmap";
     renderRef.current?.();
   }, [resetViewToken]);
 
